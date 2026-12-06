@@ -1,46 +1,62 @@
 #!/bin/bash
+# transcribe - whisper.cpp wrapper (Core ML + Silero VAD)
+# Model override: WHISPER_MODEL=large-v3-turbo transcribe opname.m4a nl
+
+WHISPER_DIR="$HOME/Developer/tools/whisper.cpp"
+MODEL="${WHISPER_MODEL:-large-v3}"
+CLI="$WHISPER_DIR/build/bin/whisper-cli"
+MODEL_FILE="$WHISPER_DIR/models/ggml-${MODEL}.bin"
+COREML_DIR="$WHISPER_DIR/models/ggml-${MODEL}-encoder.mlmodelc"
+VAD_FILE="$WHISPER_DIR/models/ggml-silero-v5.1.2.bin"
+THREADS="$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || sysctl -n hw.physicalcpu)"
 
 LANGUAGES="tr en nl fr de es it pt ja zh auto"
 
-# Check if filename argument is provided
 if [ $# -eq 0 ]; then
     echo "Usage: transcribe <audio-file>... [language]"
     echo "Supported formats: .m4a, .mp3, .wav, .mp4, .mkv, .wmv, .avi, .flac, etc."
     echo ""
     echo "Language codes (optional, as last argument):"
-    echo "  tr - Turkish"
-    echo "  en - English (default)"
-    echo "  nl - Dutch"
-    echo "  fr - French"
-    echo "  de - German"
-    echo "  es - Spanish"
-    echo "  it - Italian"
-    echo "  pt - Portuguese"
-    echo "  ja - Japanese"
-    echo "  zh - Chinese"
-    echo "  auto - Auto-detect"
+    echo "  tr - Turkish      en - English (default)   nl - Dutch"
+    echo "  fr - French       de - German              es - Spanish"
+    echo "  it - Italian      pt - Portuguese          ja - Japanese"
+    echo "  zh - Chinese      auto - Auto-detect"
+    echo ""
+    echo "Model: $MODEL (override with WHISPER_MODEL=large-v3-turbo)"
     echo ""
     echo "Examples:"
     echo "  transcribe recording.m4a tr"
     echo "  transcribe *.m4a"
-    echo "  transcribe *.m4a tr"
+    echo "  WHISPER_MODEL=large-v3-turbo transcribe *.m4a nl"
     exit 1
 fi
 
-# Check if the last argument is a language code
+# Pre-flight checks
+for f in "$CLI" "$MODEL_FILE" "$VAD_FILE"; do
+    if [ ! -f "$f" ]; then
+        echo "Error: missing $f"
+        exit 1
+    fi
+done
+command -v ffmpeg >/dev/null || { echo "Error: ffmpeg not found (brew install ffmpeg)"; exit 1; }
+[ -d "$COREML_DIR" ] || echo "Note: no Core ML encoder for $MODEL, running on Metal only."
+
+# Optional language code as last argument
 LAST_ARG="${!#}"
 LANGUAGE="en"
 FILES=("$@")
-
-if echo "$LANGUAGES" | grep -qw "$LAST_ARG" && [ $# -gt 1 ]; then
+if echo "$LANGUAGES" | grep -qw -- "$LAST_ARG" && [ $# -gt 1 ]; then
     LANGUAGE="$LAST_ARG"
     FILES=("${@:1:$#-1}")
 fi
 
+# Temporary WAVs go to their own folder, never next to (or over) the original
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
+
 FAILED=0
 
 for INPUT_FILE in "${FILES[@]}"; do
-    # Check if file exists
     if [ ! -f "$INPUT_FILE" ]; then
         echo "Error: File not found: $INPUT_FILE"
         FAILED=1
@@ -49,53 +65,38 @@ for INPUT_FILE in "${FILES[@]}"; do
 
     BASENAME=$(basename "$INPUT_FILE" | sed 's/\.[^.]*$//')
     DIR=$(dirname "$INPUT_FILE")
-    WAV_FILE="${DIR}/${BASENAME}.wav"
+    WAV_FILE="$WORK_DIR/${BASENAME}.wav"
 
-    # Convert to WAV format with light cleanup
-    # Convert to WAV format (source is already 16k mono from Teams)
     echo "[$BASENAME] Converting audio..."
-    ffmpeg -i "$INPUT_FILE" \
-        -ar 16000 -ac 1 -c:a pcm_s16le "$WAV_FILE" -y -loglevel error
-
-    if [ $? -ne 0 ]; then
+    if ! ffmpeg -nostdin -i "$INPUT_FILE" \
+        -ar 16000 -ac 1 -c:a pcm_s16le "$WAV_FILE" -y -loglevel error; then
         echo "[$BASENAME] Error: FFmpeg conversion failed"
         FAILED=1
         continue
     fi
 
-    # Run whisper transcription with anti-hallucination settings
-    ~/Developer/tools/whisper.cpp/build/bin/whisper-cli \
-        -m ~/Developer/tools/whisper.cpp/models/ggml-large-v3.bin \
+    # -of writes BASENAME.txt/.json/.vtt/.srt directly next to the source file
+    if "$CLI" \
+        -m "$MODEL_FILE" \
         -l "$LANGUAGE" \
-        -t 12 \
+        -t "$THREADS" \
         --vad \
-        -vm ~/Developer/tools/whisper.cpp/models/ggml-silero-v5.1.2.bin \
+        -vm "$VAD_FILE" \
         --vad-threshold 0.5 \
         --vad-min-silence-duration-ms 500 \
         -et 2.4 \
         -mc 0 \
         -sns \
         -otxt -ojf -ovtt -osrt \
-        -f "$WAV_FILE"
-
-    if [ $? -eq 0 ]; then
-        # Rename output files to remove .wav extension
-        if [ -f "${WAV_FILE}.txt" ]; then
-            mv "${WAV_FILE}.txt" "${DIR}/${BASENAME}.txt"
-        fi
-        if [ -f "${WAV_FILE}.json" ]; then
-            mv "${WAV_FILE}.json" "${DIR}/${BASENAME}.json"
-        fi
-
-        # Remove temporary WAV file
-        rm "$WAV_FILE"
-
-        echo "[$BASENAME] Done! Output: ${BASENAME}.txt and ${BASENAME}.json"
+        -of "${DIR}/${BASENAME}" \
+        -f "$WAV_FILE"; then
+        echo "[$BASENAME] Done! Output: ${BASENAME}.txt/.json/.vtt/.srt"
     else
         echo "[$BASENAME] Error: Transcription failed"
-        rm -f "$WAV_FILE"
         FAILED=1
     fi
+
+    rm -f "$WAV_FILE"
 done
 
 exit $FAILED

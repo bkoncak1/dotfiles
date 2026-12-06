@@ -3,3 +3,5 @@
 	email = bekir.koncak@bkir.nl\n
 [core]
 	autocrlf = input
+[includeIf "gitdir:~/Developer/git/waternet/"]
+    path = ~/.gitconfig-waternet
